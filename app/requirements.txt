@@ -4,3 +4,4 @@ botocore==1.44.23
 numpy==2.4.6
 pandas==2.3.3
 streamlit==1.68.0
+plotly==7.2.0
