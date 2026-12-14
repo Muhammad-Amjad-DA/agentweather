@@ -1,6 +1,8 @@
-hopsworks[python]
-pandas
-numpy
+hopsworks[python]==5.2.5
+boto3==1.44.23
+botocore==1.44.23
+pandas==2.3.3
+numpy==2.4.6
 requests
 joblib
 scikit-learn==1.6.1
