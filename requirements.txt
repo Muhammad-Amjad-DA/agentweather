@@ -1,0 +1,9 @@
+hopsworks[python]
+pandas
+numpy
+requests
+joblib
+scikit-learn==1.6.1
+tensorflow==2.21.0
+prophet==1.5.0
+langgraph==1.2.25
