@@ -71,6 +71,13 @@ def add_features(df):
     return df
 
 
+def set_output(new_rows):
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a") as f:
+            f.write(f"new={new_rows}\n")
+
+
 def match_types(new, reference):
     new = new[reference.columns].copy()
     for c in reference.columns:
@@ -98,6 +105,7 @@ def main():
     live = fetch_live_row()
     if live["time"].iloc[0] <= last_stored:
         print("This hour is already stored:", last_stored)
+        set_output("false")
         return
     gap = live["time"].iloc[0] - last_stored
     missing = pd.DataFrame()
@@ -117,6 +125,7 @@ def main():
     new = df[df["time"] > last_stored]
     raw_fg.insert(match_types(new, history), write_options={"wait_for_job": True})
     feat_fg.insert(match_types(new, feat_fg.read()), write_options={"wait_for_job": True})
+    set_output("true")
     print(f"Stored {len(new)} new hour(s): {new['time'].min()} -> {new['time'].max()}")
 
 
