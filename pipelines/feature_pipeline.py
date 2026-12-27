@@ -88,6 +88,18 @@ def match_types(new, reference):
     return new
 
 
+def read_recent(fg, days=7):
+    cutoff = (pd.Timestamp.now(tz="Asia/Karachi") - pd.Timedelta(days=days)).tz_localize(None).to_pydatetime()
+    try:
+        df = fg.filter(fg.time >= cutoff).read()
+    except Exception as e:
+        print("Recent read failed, reading full table:", e)
+        df = fg.read()
+    if df.empty:
+        df = fg.read()
+    return df
+
+
 def main():
     project = hopsworks.login(project="Agent_Weather_project", host="eu-west.cloud.hopsworks.ai",
                               port=443, api_key_value=os.environ["HOPSWORKS_KEY"])
@@ -95,7 +107,7 @@ def main():
     raw_fg = fs.get_feature_group("weather_raw", version=1)
     feat_fg = fs.get_feature_group("weather_features", version=1)
 
-    history = raw_fg.read()
+    history = read_recent(raw_fg)
     if history["time"].dt.tz is not None:
         history["time"] = history["time"].dt.tz_localize(None)
     history = history.sort_values("time")
@@ -124,7 +136,7 @@ def main():
 
     new = df[df["time"] > last_stored]
     raw_fg.insert(match_types(new, history), write_options={"wait_for_job": True})
-    feat_fg.insert(match_types(new, feat_fg.read()), write_options={"wait_for_job": True})
+    feat_fg.insert(match_types(new, read_recent(feat_fg)), write_options={"wait_for_job": True})
     set_output("true")
     print(f"Stored {len(new)} new hour(s): {new['time'].min()} -> {new['time'].max()}")
 
