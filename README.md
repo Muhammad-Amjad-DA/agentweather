@@ -4,6 +4,8 @@ Automated 24-hour weather and air-quality forecasting for Karachi with an agenti
 
 **Live dashboard:** https://agentweather-khi-forecast.streamlit.app/
 
+![AgentWeather dashboard](images/dashboard.png)
+
 ## What it does
 Every hour the system fetches Karachi's weather and air quality, forecasts the next 24 hours, raises hazard alerts, checks for drift and writes a news-style weather report. Models are retrained every night and replaced only when a new model is better.
 
