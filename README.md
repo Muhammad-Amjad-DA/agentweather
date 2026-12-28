@@ -4,6 +4,8 @@ Automated 24-hour weather and air-quality forecasting for Karachi with an agenti
 
 **Live dashboard:** https://agentweather-khi-forecast.streamlit.app/
 
+**Project report (PDF):** [AgentWeather_Report.pdf](AgentWeather_Report.pdf)
+
 ![AgentWeather dashboard](images/dashboard.png)
 
 ## What it does
