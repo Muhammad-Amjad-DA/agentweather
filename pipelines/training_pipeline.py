@@ -3,6 +3,7 @@ import numpy as np, pandas as pd
 from sklearn.linear_model import Ridge
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+import storage
 
 TARGETS = ["temperature", "humidity", "wind_speed", "wind_direction", "precipitation",
            "precipitation_probability", "uv_index", "us_aqi"]
@@ -16,9 +17,7 @@ def score(y, p):
 
 
 def load_data(fs):
-    df = fs.get_feature_group("weather_features", version=1).read()
-    if df["time"].dt.tz is not None:
-        df["time"] = df["time"].dt.tz_localize(None)
+    df = storage.read_table("weather_features", fs)
     df = df.sort_values("time").reset_index(drop=True)
     for m in TARGETS:
         df[m + "_target"] = df[m].shift(-24)
@@ -79,12 +78,23 @@ def train_all(data, X, split):
     return preds, models
 
 
+def current_model(mr, m):
+    if mr is not None:
+        try:
+            best = storage.limit(300, lambda: max(mr.get_models("weather_" + m), key=lambda v: v.version))
+            return storage.limit(600, best.download), int(best.version)
+        except Exception as e:
+            print(f"{m}: Model Registry not available, using backup model ({str(e)[:150]})")
+    path, info = storage.load_model_backup(m)
+    if path is None:
+        return None, 0
+    return path, int(info.get("version", 0))
+
+
 def current_model_rmse(mr, m, data, X, split):
-    try:
-        best = max(mr.get_models("weather_" + m), key=lambda v: v.version)
-    except Exception:
+    path, _ = current_model(mr, m)
+    if path is None:
         return None, None
-    path = best.download()
     info = json.load(open(f"{path}/info.json"))
     kind, feats, i = info["model_type"], info["features"], info["target_index"]
     val = data.iloc[split:]
@@ -123,17 +133,22 @@ def save_model(mr, m, kind, models, X, scores):
     json.dump({"metric": m, "model_type": kind, "features": X, "targets": TARGETS,
                "target_index": TARGETS.index(m), "predicts": "24h change added to current value"},
               open(f"{folder}/info.json", "w"))
-    model = mr.python.create_model(name="weather_" + m,
-                                   metrics={"rmse": scores["RMSE"], "mae": scores["MAE"], "r2": scores["R2"]},
-                                   description=f"{kind} for {m}, 24h-ahead forecast")
-    model.save(folder)
+    _, old_version = current_model(None, m)
+    version = old_version + 1
+    if mr is not None:
+        try:
+            model = mr.python.create_model(name="weather_" + m,
+                                           metrics={"rmse": scores["RMSE"], "mae": scores["MAE"], "r2": scores["R2"]},
+                                           description=f"{kind} for {m}, 24h-ahead forecast")
+            storage.limit(900, model.save, folder)
+            version = max(version, int(model.version))
+        except Exception as e:
+            print(f"{m}: could not save to Model Registry, saved to backup only ({str(e)[:150]})")
+    storage.save_model_backup(m, folder, version, scores)
 
 
 def main():
-    import hopsworks
-    project = hopsworks.login(project="Agent_Weather_project", host="eu-west.cloud.hopsworks.ai",
-                              port=443, api_key_value=os.environ["HOPSWORKS_KEY"])
-    fs, mr = project.get_feature_store(), project.get_model_registry()
+    fs, mr = storage.connect_if_active()
 
     data, X = load_data(fs)
     split = int(len(data) * 0.8)
