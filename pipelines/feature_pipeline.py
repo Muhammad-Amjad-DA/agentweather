@@ -1,7 +1,7 @@
 import os
 import requests
 import pandas as pd
-import hopsworks
+import storage
 
 LAT, LON = 24.86, 67.01
 RAW_COLS = ["temperature", "humidity", "wind_speed", "wind_direction", "precipitation",
@@ -78,39 +78,44 @@ def set_output(new_rows):
             f.write(f"new={new_rows}\n")
 
 
-def match_types(new, reference):
-    new = new[reference.columns].copy()
-    for c in reference.columns:
-        if pd.api.types.is_integer_dtype(reference[c]):
-            new[c] = new[c].round().astype(reference[c].dtype)
-        elif c != "time":
-            new[c] = new[c].astype(reference[c].dtype)
-    return new
-
-
-def read_recent(fg, days=7):
-    cutoff = (pd.Timestamp.now(tz="Asia/Karachi") - pd.Timedelta(days=days)).tz_localize(None).to_pydatetime()
-    try:
-        df = fg.filter(fg.time >= cutoff).read()
-    except Exception as e:
-        print("Recent read failed, reading full table:", e)
-        df = fg.read()
-    if df.empty:
-        df = fg.read()
-    return df
+def rebuild_history():
+    start = pd.Timestamp("2024-12-31 23:00")
+    end = pd.Timestamp.now(tz="Asia/Karachi").floor("h").tz_localize(None)
+    print("No stored data found: downloading history from Open-Meteo", start, "->", end)
+    df = fetch_missing_hours(start, end)
+    df = df.set_index("time").reindex(pd.date_range(df["time"].min(), df["time"].max(), freq="h"))
+    df.index.name = "time"
+    df[RAW_COLS] = df[RAW_COLS].interpolate(method="time", limit=6).ffill().bfill()
+    df = df.reset_index()
+    df["time_id"] = (df["time"] - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1)
+    return add_features(df)
 
 
 def main():
-    project = hopsworks.login(project="Agent_Weather_project", host="eu-west.cloud.hopsworks.ai",
-                              port=443, api_key_value=os.environ["HOPSWORKS_KEY"])
-    fs = project.get_feature_store()
-    raw_fg = fs.get_feature_group("weather_raw", version=1)
-    feat_fg = fs.get_feature_group("weather_features", version=1)
+    status = storage.read_status()
+    fs, _ = storage.connect()
+    if fs is not None and status.get("active_source") == "backup":
+        if not storage.sync_to_hopsworks(fs):
+            fs = None
+    storage.set_source("hopsworks" if fs is not None else "backup",
+                       "" if fs is not None else "Hopsworks login or read failed")
 
-    history = read_recent(raw_fg)
-    if history["time"].dt.tz is not None:
-        history["time"] = history["time"].dt.tz_localize(None)
-    history = history.sort_values("time")
+    history = storage.read_table("weather_raw", fs, days=7).sort_values("time")
+    backup_raw = storage.read_backup("weather_raw")
+    if fs is not None and len(history):
+        backup_last = backup_raw["time"].max() if len(backup_raw) else pd.Timestamp("2000-01-01")
+        catch_up = history[history["time"] > backup_last]
+        if len(catch_up):
+            storage.add_to_backup("weather_raw", catch_up)
+            storage.add_to_backup("weather_features", storage.read_table("weather_features", fs, days=7))
+    if not len(history):
+        full = rebuild_history()
+        storage.add_to_backup("weather_raw", full[["time"] + RAW_COLS + ["time_id"]])
+        storage.add_to_backup("weather_features", full)
+        set_output("true")
+        print(f"Stored {len(full)} hours from Open-Meteo")
+        return
+
     last_stored = history["time"].max()
     recent = history[history["time"] > last_stored - pd.Timedelta(days=3)]
 
@@ -135,8 +140,12 @@ def main():
     df = add_features(df)
 
     new = df[df["time"] > last_stored]
-    raw_fg.insert(match_types(new, history), write_options={"wait_for_job": True})
-    feat_fg.insert(match_types(new, read_recent(feat_fg)), write_options={"wait_for_job": True})
+    features_ref = storage.read_table("weather_features", fs, days=7)
+    if storage.save_table("weather_raw", storage.match_types(new, history), fs, "Hourly raw weather + air quality, Karachi"):
+        storage.save_table("weather_features", storage.match_types(new, features_ref), fs, "Hourly features, Karachi")
+    else:
+        storage.add_to_backup("weather_features", storage.match_types(new, features_ref))
+        print(f"saved {len(new)} rows -> weather_features (backup)")
     set_output("true")
     print(f"Stored {len(new)} new hour(s): {new['time'].min()} -> {new['time'].max()}")
 
