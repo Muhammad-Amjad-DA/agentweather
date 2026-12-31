@@ -1,3 +1,5 @@
+import io
+import requests
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -16,6 +18,8 @@ METRICS = {
 }
 BLUE = "#338ced"
 ORANGE = "#e76624"
+GREY = "#9c9c9c"
+BACKUP_URL = "https://raw.githubusercontent.com/Muhammad-Amjad-DA/agentweather/data/"
 
 
 def name(metric):
@@ -44,16 +48,44 @@ def connect():
     return project.get_feature_store()
 
 
-@st.cache_data(ttl=900)
-def load(table, version=1):
-    try:
-        df = connect().get_feature_group(table, version=version).read()
-    except Exception:
-        return pd.DataFrame()
+def fix_times(df):
     for col in df.columns:
         if pd.api.types.is_datetime64_any_dtype(df[col]) and df[col].dt.tz is not None:
             df[col] = df[col].dt.tz_localize(None)
     return df
+
+
+@st.cache_data(ttl=300)
+def load_status():
+    try:
+        return requests.get(BACKUP_URL + "status.json", timeout=20).json()
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=900)
+def load_backup(table):
+    try:
+        r = requests.get(BACKUP_URL + table + ".parquet", timeout=60)
+        r.raise_for_status()
+        return fix_times(pd.read_parquet(io.BytesIO(r.content)))
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=900)
+def load(table, version=1):
+    if load_status().get("active_source", "hopsworks") == "hopsworks":
+        try:
+            return fix_times(connect().get_feature_group(table, version=version).read())
+        except Exception:
+            pass
+    return load_backup(table)
+
+
+status = load_status()
+source = status.get("active_source", "hopsworks")
+source_name = "Hopsworks Feature Store" if source == "hopsworks" else "Backup storage (GitHub data branch)"
 
 
 weather = load("weather_raw")
@@ -63,6 +95,7 @@ alerts = load("alert_log")
 drift = load("drift_log")
 llm_calls = load("agent_call_log")
 explanations = load("model_explanations", 2)
+backtests = load_backup("backtest_ledger")
 
 st.title("🌤️ AgentWeather: Karachi 24-hour forecast")
 
@@ -77,6 +110,8 @@ target_time = latest["target_time"].iloc[0]
 
 with st.sidebar:
     st.header("System status")
+    st.write(f"**Data source:** {source_name}")
+    st.write(f"**Last updated:** {status.get('last_updated', 'unknown')[:16]}")
     st.write(f"**Latest weather data:** {weather['time'].max():%d %b, %I %p}")
     st.write(f"**Latest forecast run:** {last_run:%d %b, %I:%M %p}")
     st.write(f"**Hours of data stored:** {len(weather):,}")
@@ -85,12 +120,21 @@ with st.sidebar:
         st.rerun()
     st.divider()
     st.write("**How it works**")
-    st.write("Every hour, GitHub Actions fetches new weather data, saves it to Hopsworks, "
-             "and runs 4 agents: Forecast, Alert, Drift and Weather Report. "
-             "The models are retrained every night.")
+    st.write("Every hour, GitHub Actions fetches new weather data, saves it to Hopsworks "
+             "and to a backup copy on GitHub, and runs 4 agents: Forecast, Alert, Drift and Weather Report. "
+             "The models are retrained every night. If Hopsworks is down, everything runs on the backup.")
+    outages = status.get("outages", [])
+    if outages:
+        st.write("**Hopsworks outages**")
+        for o in outages:
+            st.caption(f"{o['start'][:16]} → {(o['end'] or 'ongoing')[:16]}: {o.get('reason', '')}")
     st.caption("All times are Karachi time. AQI uses the US EPA scale.")
 
-st.caption(f"Forecast made on {last_run:%d %b %Y at %I:%M %p} for **{target_time:%A %d %b, %I %p}**.")
+st.caption(f"Forecast made on {last_run:%d %b %Y at %I:%M %p} for **{target_time:%A %d %b, %I %p}**. "
+           f"Last updated {status.get('last_updated', 'unknown')[:16]} · Data source: **{source_name}**")
+if source == "backup":
+    st.warning("Hopsworks is unavailable, so the system is running on its backup storage. "
+               "Forecasts and agents keep running; data is copied back to Hopsworks when it returns.")
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs(["📈 Forecast", "🚨 Alerts", "🧭 Drift & LLM calls", "🔍 EDA", "🧠 Models"])
 
@@ -127,12 +171,19 @@ with tab1:
     predicted = forecasts[(forecasts["metric"] == metric) & (forecasts["target_time"] > start)]
     predicted = predicted[["target_time", "forecast"]].rename(columns={"target_time": "time", "forecast": "value"})
     predicted["series"] = "Forecast"
-    chart = pd.concat([observed, predicted]).sort_values("time")
+    parts = [observed, predicted]
+    if len(backtests):
+        bt = backtests[(backtests["metric"] == metric) & (backtests["target_time"] > start)]
+        bt = bt[["target_time", "forecast"]].rename(columns={"target_time": "time", "forecast": "value"})
+        bt["series"] = "Backtest"
+        parts.append(bt)
+    chart = pd.concat(parts).sort_values("time")
     fig = px.line(chart, x="time", y="value", color="series", markers=False,
-                  color_discrete_map={"Observed": BLUE, "Forecast": ORANGE},
+                  color_discrete_map={"Observed": BLUE, "Forecast": ORANGE, "Backtest": GREY},
                   labels={"time": "", "value": f"{name(metric)} {METRICS[metric][1]}", "series": ""})
     st.plotly_chart(fig, width="stretch")
-    st.caption("Orange shows the forecasts the system made, placed at the hour they were made for.")
+    st.caption("Orange shows the live forecasts, placed at the hour they were made for. "
+               "Grey shows backtests: forecasts made later for hours the system missed (for example during an outage).")
 
 with tab2:
     st.subheader("Hazard alerts")
