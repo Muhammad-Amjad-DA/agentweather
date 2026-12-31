@@ -1,5 +1,8 @@
 import os, json, time, uuid, joblib, requests
 import numpy as np, pandas as pd
+import storage
+
+fs, mr = None, None
 
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 
@@ -30,16 +33,29 @@ def now_karachi():
     return pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None).floor("s")
 
 def load_features():
-    d = fs.get_feature_group("weather_features", version=1).read()
-    if d["time"].dt.tz is not None:
-        d["time"] = d["time"].dt.tz_localize(None)
+    d = storage.read_table("weather_features", fs)
     return d.sort_values("time").reset_index(drop=True)
 
 _model_cache = {}
 def load_registered(metric):
     if metric not in _model_cache:
-        best = max(mr.get_models("weather_" + metric), key=lambda v: v.version)
-        path = best.download()
+        path = None
+        if mr is not None:
+            try:
+                best = storage.limit(300, lambda: max(mr.get_models("weather_" + metric), key=lambda v: v.version))
+                path = storage.limit(600, best.download)
+                version = int(best.version)
+                val_rmse = float(best.training_metrics["rmse"])
+                storage.save_model_backup(metric, path, version, {"RMSE": val_rmse})
+                path = storage.model_folder(metric)
+            except Exception as e:
+                print(f"Model Registry failed for {metric}, using backup model:", str(e)[:200])
+                path = None
+        if path is None:
+            path, saved = storage.load_model_backup(metric)
+            if path is None:
+                raise RuntimeError(f"No model for {metric} in Hopsworks or backup: run the Daily training workflow")
+            version, val_rmse = int(saved["version"]), float(saved["val_rmse"])
         info = json.load(open(f"{path}/info.json"))
         art = {}
         kind = info["model_type"]
@@ -49,8 +65,8 @@ def load_registered(metric):
             import tensorflow as tf
             art["model"] = tf.keras.models.load_model(f"{path}/lstm.keras")
             art["scaler"] = joblib.load(f"{path}/scaler.pkl")
-        info["val_rmse"] = float(best.training_metrics["rmse"])
-        _model_cache[metric] = (info, int(best.version), art)
+        info["val_rmse"] = val_rmse
+        _model_cache[metric] = (info, version, art)
     return _model_cache[metric]
 
 def call_llm(agent, prompt, logs):
@@ -75,9 +91,8 @@ def call_llm(agent, prompt, logs):
     return text
 
 
-def forecast_agent(state):
-    df = state["features"]
-    latest = df.iloc[[-1]]
+def forecast_at(df, idx):
+    latest = df.iloc[[idx]]
     base_time = latest["time"].iloc[0]
     target_time = base_time + pd.Timedelta(hours=24)
     rows = []
@@ -93,15 +108,36 @@ def forecast_agent(state):
             pred = float(art["model"].predict(pd.DataFrame({"ds": [target_time], "now": [now]}))["yhat"].iloc[0])
         elif kind == "LSTM":
             sc = art["scaler"]
-            window = ((df[feats].iloc[-sc["L"]:] - sc["mean"]) / sc["std"]).values.astype("float32")
+            window = ((df[feats].iloc[idx - sc["L"] + 1:idx + 1] - sc["mean"]) / sc["std"]).values.astype("float32")
             change = art["model"].predict(window[None, :, :], verbose=0)[0][i]
             pred = now + float(change * sc["dstd"][i] + sc["dmean"][i])
         lo, hi = LIMITS[m]
-        rows.append({"run_id": state["run_id"], "run_time": state["run_time"],
-                     "base_time": base_time, "target_time": target_time, "metric": m,
+        rows.append({"base_time": base_time, "target_time": target_time, "metric": m,
                      "model": kind, "model_version": version,
                      "current_value": round(now, 2), "forecast": round(float(np.clip(pred, lo, hi)), 2)})
+    return rows
+
+
+def forecast_agent(state):
+    rows = forecast_at(state["features"], len(state["features"]) - 1)
+    rows = [{"run_id": state["run_id"], "run_time": state["run_time"], **r} for r in rows]
     return {"forecasts": rows}
+
+
+def backtest_forecasts(df, ledger, done_before, created_at, max_hours=168):
+    start = df["time"].max() - pd.Timedelta(hours=max_hours)
+    first_live = ledger["base_time"].min() if len(ledger) else df["time"].max()
+    done = set(ledger["base_time"]) if len(ledger) else set()
+    if len(done_before):
+        done |= set(done_before["base_time"])
+    rows = []
+    for idx in range(len(df) - 1):
+        t = df["time"].iloc[idx]
+        if t < start or t < first_live or t in done:
+            continue
+        for r in forecast_at(df, idx):
+            rows.append({"created_at": created_at, "run_type": "backtest", **r})
+    return rows
 
 
 RULES = [
@@ -297,14 +333,7 @@ graph = g.compile()
 
 
 def read_fg(name):
-    try:
-        d = fs.get_feature_group(name, version=1).read()
-        for c in d.columns:
-            if pd.api.types.is_datetime64_any_dtype(d[c]) and d[c].dt.tz is not None:
-                d[c] = d[c].dt.tz_localize(None)
-        return d
-    except Exception:
-        return None
+    return storage.read_table(name, fs)
 
 def run_agents(force_report=False):
     run_time = now_karachi()
@@ -335,12 +364,11 @@ def _clean(d):
     return d
 
 def save(name, rows, pk, event_time, desc):
+    global fs
     if not rows:
         return
-    fg = fs.get_or_create_feature_group(name=name, version=1, description=desc,
-                                        primary_key=pk, event_time=event_time)
-    fg.insert(_clean(pd.DataFrame(rows)), write_options={"wait_for_job": True})
-    print(f"saved {len(rows)} rows -> {name}")
+    if not storage.save_table(name, _clean(pd.DataFrame(rows)), fs, desc):
+        fs = None
 
 def save_logs(result):
     save("forecast_ledger", result["forecasts"], ["run_id", "metric"], "run_time",
@@ -380,11 +408,7 @@ def request_retraining():
 
 def main():
     global fs, mr, GROQ_MODEL
-    import hopsworks
-    project = hopsworks.login(project="Agent_Weather_project", host="eu-west.cloud.hopsworks.ai",
-                              port=443, api_key_value=os.environ["HOPSWORKS_KEY"])
-    fs = project.get_feature_store()
-    mr = project.get_model_registry()
+    fs, mr = storage.connect_if_active()
     GROQ_MODEL = pick_groq_model()
     print("Using Groq model:", GROQ_MODEL)
 
@@ -403,6 +427,14 @@ def main():
             if e["drifted"]:
                 e["action"] = "drift logged, retraining already requested in the last 24h"
     save_logs(result)
+
+    ledger = pd.concat([result.get("ledger_history"), pd.DataFrame(result["forecasts"])], ignore_index=True)
+    backtests = backtest_forecasts(result["features"], ledger, read_fg("backtest_ledger"), result["run_time"])
+    if backtests:
+        hours = sorted({r["base_time"] for r in backtests})
+        print(f"Backtest forecasts for {len(hours)} missed hour(s): {hours[0]} -> {hours[-1]}")
+        save("backtest_ledger", backtests, ["base_time", "metric"], "created_at",
+             "Forecasts made after the fact for hours with no live run (backtests)")
     if result["retrain"] and not already_asked:
         request_retraining()
 
