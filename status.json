@@ -1,0 +1,11 @@
+{
+  "active_source": "hopsworks",
+  "outages": [
+    {
+      "start": "2027-01-02 14:45:48",
+      "end": "2027-01-02 22:49:57",
+      "reason": "Hopsworks login or read failed"
+    }
+  ],
+  "last_updated": "2027-01-02 22:49:57"
+}
